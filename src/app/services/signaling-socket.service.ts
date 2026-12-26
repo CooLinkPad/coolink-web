@@ -25,6 +25,7 @@ export class SignalingSocketService implements OnDestroy {
 
     this.client = new BrowserSocketClient({
       reconnect: true,
+      heartbeatTimeout: 60_000,
       ...options,
     });
 

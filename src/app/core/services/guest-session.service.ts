@@ -93,6 +93,13 @@ export class GuestSessionService implements OnDestroy {
       await this.signaling.connectAndWait({
         url: wsUrl,
         reconnect: true,
+        onOpen: () => {
+          const current = this.session();
+          const token = this.guestToken();
+          if (this.phase() === 'approved' && current && token) {
+            void this.resumeApprovedGuest(current.sessionId, token);
+          }
+        },
       });
 
       this.bindListeners();
@@ -134,12 +141,38 @@ export class GuestSessionService implements OnDestroy {
   }
 
   leave(): void {
+    const sessionId = this.session()?.sessionId;
+    if (sessionId && this.socketState() === 'connected') {
+      this.signaling.sendEvent('guest:leave', { sessionId });
+    }
+    this.webrtc.detach();
     this.cleanupSocket();
     this.session.set(null);
     this.guestToken.set(null);
     this.lastRttMs.set(null);
     this.phase.set('idle');
     this.statusMessage.set(null);
+  }
+
+  private async resumeApprovedGuest(
+    sessionId: string,
+    guestToken: string,
+  ): Promise<void> {
+    try {
+      const res = await this.signaling.request<{
+        ok: boolean;
+        session: GuestSessionView;
+      }>('guest:resume', { sessionId, guestToken });
+      if (res?.session) {
+        this.session.set(res.session);
+        this.hostOnline.set(res.session.hostOnline);
+      }
+    } catch {
+      this.webrtc.detach();
+      this.phase.set('closed');
+      this.statusMessage.set('A conexao com a sessao expirou. Entre novamente.');
+      this.cleanupSocket();
+    }
   }
 
   private bindListeners(): void {
@@ -172,6 +205,7 @@ export class GuestSessionService implements OnDestroy {
 
     this.unsubs.push(
       this.signaling.on<{ reason?: string }>('session:closed', (payload) => {
+        this.webrtc.detach();
         this.phase.set('closed');
         this.statusMessage.set(
           payload.reason ?? 'A sessao foi encerrada pelo Host.',

@@ -3,10 +3,14 @@ import type { SocketUnsubscribe } from '@raymondfox/ts-toolbox/socket/browser';
 import { SignalingSocketService } from '../../services/signaling-socket.service';
 import type { GamepadState } from '../models/gamepad.models';
 
+export type TransportMode = 'lan' | 'p2p' | 'turn' | 'unknown';
+
 export interface GuestWebRtcStats {
   iceState: string;
   peerState: string;
   dataChannelState: string;
+  transportMode: TransportMode;
+  turnWarning: string | null;
   rttMs: number | null;
   fps: number;
   bitrateKbps: number;
@@ -19,6 +23,8 @@ const INITIAL_STATS: GuestWebRtcStats = {
   iceState: 'new',
   peerState: 'waiting',
   dataChannelState: 'closed',
+  transportMode: 'unknown',
+  turnWarning: null,
   rttMs: null,
   fps: 0,
   bitrateKbps: 0,
@@ -27,6 +33,14 @@ const INITIAL_STATS: GuestWebRtcStats = {
   hasAudio: false,
 };
 
+const FALLBACK_STUN_SERVERS: RTCIceServer[] = [
+  {
+    urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'],
+  },
+];
+
+const TURN_REPORT_INTERVAL_MS = 10_000;
+
 @Injectable({ providedIn: 'root' })
 export class WebRtcGuestService implements OnDestroy {
   private readonly signaling = inject(SignalingSocketService);
@@ -34,11 +48,16 @@ export class WebRtcGuestService implements OnDestroy {
   private pc: RTCPeerConnection | null = null;
   private dataChannel: RTCDataChannel | null = null;
   private signalUnsub: SocketUnsubscribe | null = null;
+  private quotaExceededUnsub: SocketUnsubscribe | null = null;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
   private activeSessionId: string | null = null;
   private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
+  private iceServersPromise: Promise<RTCIceServer[]> | null = null;
   private lastBytesReceived = 0;
   private lastStatsTimestamp = 0;
+  private lastRelayTotalBytes = 0;
+  private pendingRelayBytesToReport = 0;
+  private lastRelayReportAt = 0;
 
   readonly remoteStream = signal<MediaStream | null>(null);
   readonly stats = signal<GuestWebRtcStats>({ ...INITIAL_STATS });
@@ -50,6 +69,19 @@ export class WebRtcGuestService implements OnDestroy {
     this.detach();
     this.activeSessionId = sessionId;
     this.stats.set({ ...INITIAL_STATS, peerState: 'waiting_offer' });
+    this.iceServersPromise = this.fetchIceServers(sessionId);
+
+    this.quotaExceededUnsub = this.signaling.on<{ reason?: string }>(
+      'turn:quota-exceeded',
+      (msg) => {
+        this.stats.update((s) => ({
+          ...s,
+          turnWarning:
+            msg?.reason ??
+            'Limite mensal do TURN atingido — relay encerrado automaticamente.',
+        }));
+      },
+    );
 
     this.signalUnsub = this.signaling.on<{
       sessionId: string;
@@ -81,10 +113,14 @@ export class WebRtcGuestService implements OnDestroy {
   }
 
   detach(): void {
+    this.flushPendingRelayUsage();
     this.stopStatsPolling();
     this.signalUnsub?.();
     this.signalUnsub = null;
+    this.quotaExceededUnsub?.();
+    this.quotaExceededUnsub = null;
     this.activeSessionId = null;
+    this.iceServersPromise = null;
     this.pendingRemoteCandidates = [];
 
     if (this.dataChannel) {
@@ -108,12 +144,36 @@ export class WebRtcGuestService implements OnDestroy {
   private async handleOffer(offer: RTCSessionDescriptionInit): Promise<void> {
     this.closePeerOnly();
 
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const pendingIce = this.iceServersPromise;
+    this.iceServersPromise = null;
+    const iceServers = pendingIce
+      ? await pendingIce
+      : this.activeSessionId
+        ? await this.fetchIceServers(this.activeSessionId)
+        : FALLBACK_STUN_SERVERS;
+
+    const pc = new RTCPeerConnection({ iceServers });
     this.pc = pc;
     const stream = new MediaStream();
     this.remoteStream.set(stream);
 
     pc.ontrack = (event) => {
+      // Request minimal jitter buffer / playout delay for low-latency gaming
+      const receiver = event.receiver as RTCRtpReceiver & {
+        playoutDelayHint?: number;
+        jitterBufferTarget?: number;
+      };
+      if (event.track.kind === 'video') {
+        try {
+          if ('playoutDelayHint' in receiver) {
+            receiver.playoutDelayHint = 0.02;
+          }
+          if ('jitterBufferTarget' in receiver) {
+            receiver.jitterBufferTarget = 20;
+          }
+        } catch {}
+      }
+
       if (event.streams && event.streams[0]) {
         for (const track of event.streams[0].getTracks()) {
           if (!stream.getTrackById(track.id)) {
@@ -209,6 +269,9 @@ export class WebRtcGuestService implements OnDestroy {
     this.stopStatsPolling();
     this.lastBytesReceived = 0;
     this.lastStatsTimestamp = 0;
+    this.lastRelayTotalBytes = 0;
+    this.pendingRelayBytesToReport = 0;
+    this.lastRelayReportAt = Date.now();
 
     this.statsTimer = setInterval(() => {
       void this.collectStats();
@@ -222,6 +285,31 @@ export class WebRtcGuestService implements OnDestroy {
     }
   }
 
+  private async fetchIceServers(sessionId: string): Promise<RTCIceServer[]> {
+    try {
+      const res = await this.signaling.request<{
+        iceServers?: RTCIceServer[];
+      }>('webrtc:get-ice-servers', { sessionId }, 6000);
+      if (res?.iceServers && res.iceServers.length > 0) {
+        return res.iceServers;
+      }
+    } catch {}
+    return FALLBACK_STUN_SERVERS;
+  }
+
+  private flushPendingRelayUsage(): void {
+    if (!this.activeSessionId || this.pendingRelayBytesToReport <= 0) {
+      return;
+    }
+    const deltaBytes = this.pendingRelayBytesToReport;
+    this.pendingRelayBytesToReport = 0;
+    this.lastRelayReportAt = Date.now();
+    this.signaling.sendEvent('webrtc:turn-usage', {
+      sessionId: this.activeSessionId,
+      deltaBytes,
+    });
+  }
+
   private async collectStats(): Promise<void> {
     if (!this.pc) return;
     try {
@@ -230,14 +318,29 @@ export class WebRtcGuestService implements OnDestroy {
       let fps = 0;
       let bitrateKbps = 0;
       let resolution = this.stats().resolution;
+      let transportMode: TransportMode = this.stats().transportMode;
+
+      const candidateTypes = new Map<string, string>();
+      let selectedPair: {
+        localCandidateId?: string;
+        remoteCandidateId?: string;
+        bytesReceived?: number;
+        bytesSent?: number;
+        currentRoundTripTime?: number;
+        nominated?: boolean;
+        state?: string;
+      } | null = null;
 
       report.forEach((stat) => {
-        if (
-          stat.type === 'candidate-pair' &&
-          stat.state === 'succeeded' &&
-          typeof stat.currentRoundTripTime === 'number'
-        ) {
-          rttMs = Math.round(stat.currentRoundTripTime * 1000);
+        if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
+          if (typeof stat.id === 'string' && typeof stat.candidateType === 'string') {
+            candidateTypes.set(stat.id, stat.candidateType);
+          }
+        }
+        if (stat.type === 'candidate-pair' && stat.state === 'succeeded') {
+          if (!selectedPair || stat.nominated) {
+            selectedPair = stat;
+          }
         }
         if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
           if (typeof stat.framesPerSecond === 'number') {
@@ -258,8 +361,55 @@ export class WebRtcGuestService implements OnDestroy {
         }
       });
 
+      if (selectedPair) {
+        const pair = selectedPair as {
+          localCandidateId?: string;
+          remoteCandidateId?: string;
+          bytesReceived?: number;
+          bytesSent?: number;
+          currentRoundTripTime?: number;
+        };
+        if (typeof pair.currentRoundTripTime === 'number') {
+          rttMs = Math.round(pair.currentRoundTripTime * 1000);
+        }
+        const localType = pair.localCandidateId
+          ? candidateTypes.get(pair.localCandidateId)
+          : undefined;
+        const remoteType = pair.remoteCandidateId
+          ? candidateTypes.get(pair.remoteCandidateId)
+          : undefined;
+
+        if (localType === 'relay' || remoteType === 'relay') {
+          transportMode = 'turn';
+          const totalRelayBytes =
+            (typeof pair.bytesReceived === 'number' ? pair.bytesReceived : 0) +
+            (typeof pair.bytesSent === 'number' ? pair.bytesSent : 0);
+          if (this.lastRelayTotalBytes > 0 && totalRelayBytes > this.lastRelayTotalBytes) {
+            this.pendingRelayBytesToReport += totalRelayBytes - this.lastRelayTotalBytes;
+          }
+          this.lastRelayTotalBytes = totalRelayBytes;
+
+          if (
+            this.pendingRelayBytesToReport > 0 &&
+            Date.now() - this.lastRelayReportAt >= TURN_REPORT_INTERVAL_MS
+          ) {
+            this.flushPendingRelayUsage();
+          }
+        } else if (
+          localType === 'srflx' ||
+          remoteType === 'srflx' ||
+          localType === 'prflx' ||
+          remoteType === 'prflx'
+        ) {
+          transportMode = 'p2p';
+        } else if (localType === 'host' && remoteType === 'host') {
+          transportMode = 'lan';
+        }
+      }
+
       this.stats.update((s) => ({
         ...s,
+        transportMode,
         rttMs: rttMs ?? s.rttMs,
         fps,
         bitrateKbps,
@@ -269,6 +419,7 @@ export class WebRtcGuestService implements OnDestroy {
   }
 
   private closePeerOnly(): void {
+    this.flushPendingRelayUsage();
     this.stopStatsPolling();
     if (this.dataChannel) {
       try {

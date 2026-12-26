@@ -110,14 +110,27 @@ import { WebRtcGuestService } from '../../core/services/webrtc-guest.service';
             }}
           </span>
 
-          <span class="hidden rounded-full bg-slate-900/80 px-2 py-0.5 font-mono text-[10px] text-slate-300 sm:inline">
+          <span class="rounded-full bg-slate-900/80 px-2 py-0.5 font-mono text-[10px] text-slate-300">
             {{ webrtc.stats().rttMs !== null ? webrtc.stats().rttMs + 'ms' : (guest.lastRttMs() !== null ? guest.lastRttMs() + 'ms' : '--') }}
             • {{ webrtc.stats().fps }}fps • {{ webrtc.stats().bitrateKbps }}kbps
           </span>
 
+          @if (webrtc.stats().transportMode !== 'unknown') {
+            <span
+              class="rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase"
+              [class]="
+                webrtc.stats().transportMode === 'turn'
+                  ? 'border-amber-400/40 bg-amber-500/20 text-amber-200'
+                  : 'border-emerald-400/40 bg-emerald-500/20 text-emerald-200'
+              "
+            >
+              {{ webrtc.stats().transportMode }}
+            </span>
+          }
+
           @if (bluetoothPadDetected()) {
             <span class="rounded-full bg-indigo-500/25 border border-indigo-400/40 px-2 py-0.5 text-[10px] font-bold text-indigo-200">
-              BT PAD
+              CONTROLE FISICO
             </span>
           }
         </div>
@@ -161,7 +174,7 @@ import { WebRtcGuestService } from '../../core/services/webrtc-guest.service';
             (click)="cycleOpacity()"
             class="rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-1 text-[11px] font-semibold text-slate-200"
           >
-            Pad {{ Math.round(overlayOpacity() * 100) }}%
+            {{ overlayOpacity() === 0 ? 'Pad OFF' : 'Pad ' + Math.round(overlayOpacity() * 100) + '%' }}
           </button>
 
           <button
@@ -182,7 +195,16 @@ import { WebRtcGuestService } from '../../core/services/webrtc-guest.service';
         </div>
       </header>
 
-      <!-- Multitouch Gamepad Overlay -->
+      @if (webrtc.stats().turnWarning; as turnWarn) {
+        <div
+          class="absolute inset-x-4 top-14 z-30 mx-auto max-w-lg rounded-xl border border-rose-500/50 bg-rose-950/90 px-4 py-2.5 text-center text-xs font-semibold text-rose-100 shadow-lg"
+        >
+          {{ turnWarn }}
+        </div>
+      }
+
+      <!-- Multitouch Gamepad Overlay (hidden when Pad OFF / physical Xbox controller) -->
+      @if (overlayOpacity() > 0) {
       <div
         class="pointer-events-none absolute inset-0 z-10 flex items-end justify-between px-3 pb-3 pt-14 sm:px-5 sm:pb-5"
         [style.opacity]="overlayOpacity()"
@@ -387,6 +409,7 @@ import { WebRtcGuestService } from '../../core/services/webrtc-guest.service';
           </div>
         </div>
       </div>
+      }
     </div>
   `,
 })
@@ -404,6 +427,7 @@ export class GameControllerComponent implements OnInit, OnDestroy {
   readonly bluetoothPadDetected = signal<boolean>(false);
 
   private sequence = 0;
+  private autoHidOverlayForPhysicalPad = false;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private rafId: number | null = null;
   private wakeLockSentinel: { release?: () => Promise<void> } | null = null;
@@ -540,7 +564,9 @@ export class GameControllerComponent implements OnInit, OnDestroy {
 
   cycleOpacity(): void {
     const cur = this.overlayOpacity();
-    this.overlayOpacity.set(cur > 0.7 ? 0.55 : cur > 0.35 ? 0.25 : 0.85);
+    this.overlayOpacity.set(
+      cur > 0.7 ? 0.55 : cur > 0.35 ? 0.25 : cur > 0.05 ? 0 : 0.85,
+    );
   }
 
   async enterFullscreenLandscape(): Promise<void> {
@@ -632,6 +658,10 @@ export class GameControllerComponent implements OnInit, OnDestroy {
     this.bluetoothPadDetected.set(Boolean(pad));
     if (!pad) {
       return;
+    }
+    if (!this.autoHidOverlayForPhysicalPad) {
+      this.autoHidOverlayForPhysicalPad = true;
+      this.overlayOpacity.set(0);
     }
 
     const next = this.buildTouchState();
