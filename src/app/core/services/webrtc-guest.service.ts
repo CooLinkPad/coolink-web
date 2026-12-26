@@ -46,6 +46,13 @@ export class WebRtcGuestService implements OnDestroy {
   private readonly signaling = inject(SignalingSocketService);
 
   private pc: RTCPeerConnection | null = null;
+  private videoReceiver:
+    | (RTCRtpReceiver & {
+        playoutDelayHint?: number;
+        jitterBufferTarget?: number;
+      })
+    | null = null;
+  private lastAppliedJitterMs = 0;
   private dataChannel: RTCDataChannel | null = null;
   private signalUnsub: SocketUnsubscribe | null = null;
   private quotaExceededUnsub: SocketUnsubscribe | null = null;
@@ -158,20 +165,14 @@ export class WebRtcGuestService implements OnDestroy {
     this.remoteStream.set(stream);
 
     pc.ontrack = (event) => {
-      // Request minimal jitter buffer / playout delay for low-latency gaming
+      // Adaptive jitter buffer starts at 35ms and scales dynamically with measured RTT
       const receiver = event.receiver as RTCRtpReceiver & {
         playoutDelayHint?: number;
         jitterBufferTarget?: number;
       };
       if (event.track.kind === 'video') {
-        try {
-          if ('playoutDelayHint' in receiver) {
-            receiver.playoutDelayHint = 0.02;
-          }
-          if ('jitterBufferTarget' in receiver) {
-            receiver.jitterBufferTarget = 20;
-          }
-        } catch {}
+        this.videoReceiver = receiver;
+        this.applyAdaptiveJitterBuffer(null);
       }
 
       if (event.streams && event.streams[0]) {
@@ -407,6 +408,10 @@ export class WebRtcGuestService implements OnDestroy {
         }
       }
 
+      if (rttMs !== null) {
+        this.applyAdaptiveJitterBuffer(rttMs);
+      }
+
       this.stats.update((s) => ({
         ...s,
         transportMode,
@@ -418,9 +423,41 @@ export class WebRtcGuestService implements OnDestroy {
     } catch {}
   }
 
+  private applyAdaptiveJitterBuffer(rttMs: number | null): void {
+    const receiver = this.videoReceiver;
+    if (!receiver) {
+      return;
+    }
+    // Keep 20ms on LAN, ~45ms on regional fiber, and ~0.85*RTT (up to 130ms) on long-haul
+    // internet links so NACK retransmissions recover cleanly instead of dropping frames.
+    const targetMs =
+      rttMs === null
+        ? 35
+        : rttMs <= 20
+          ? 20
+          : rttMs <= 60
+            ? 45
+            : Math.min(130, Math.max(65, Math.round(rttMs * 0.85)));
+
+    if (Math.abs(targetMs - this.lastAppliedJitterMs) < 10) {
+      return;
+    }
+    this.lastAppliedJitterMs = targetMs;
+    try {
+      if ('playoutDelayHint' in receiver) {
+        receiver.playoutDelayHint = targetMs / 1000;
+      }
+      if ('jitterBufferTarget' in receiver) {
+        receiver.jitterBufferTarget = targetMs;
+      }
+    } catch {}
+  }
+
   private closePeerOnly(): void {
     this.flushPendingRelayUsage();
     this.stopStatsPolling();
+    this.videoReceiver = null;
+    this.lastAppliedJitterMs = 0;
     if (this.dataChannel) {
       try {
         this.dataChannel.close();
